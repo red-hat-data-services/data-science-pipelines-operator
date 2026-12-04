@@ -26,7 +26,7 @@ jobs:
       event_action: ${{ steps.vars.outputs.event_action }}
     steps:
       - name: 'Download artifact'
-        uses: actions/github-script@v6
+        uses: actions/github-script@v9
         with:
           script: |
             let allArtifacts = await github.rest.actions.listWorkflowRunArtifacts({
@@ -72,7 +72,7 @@ jobs:
       SOURCE_BRANCH: ${{ needs.fetch-data.outputs.head_sha }}
       TARGET_IMAGE_TAG: odh-pr-${{ needs.fetch-data.outputs.pr_number }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - name: Build Image
         uses: ./.github/actions/build
         with:
