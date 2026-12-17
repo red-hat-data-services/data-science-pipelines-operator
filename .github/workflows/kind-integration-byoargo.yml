@@ -52,7 +52,7 @@ jobs:
         uses: ./.github/actions/kind
 
       - name: Free up disk space
-        uses: kubeflow/pipelines/.github/actions/github-disk-cleanup@master
+        uses: kubeflow/pipelines/.github/actions/github-disk-cleanup@main
 
       - name: Run test
         id: test
