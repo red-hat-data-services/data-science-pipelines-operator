@@ -280,6 +280,14 @@ To understand how these components interact with each other please refer to the 
 
 ## Deploying Optional Components
 
+### External PostgreSQL
+
+The database role needs `CONNECT` on the database and `USAGE` and `CREATE` on the schema. If you omit `spec.database.externalDB.schema`, DSPO uses `public`. Fresh PostgreSQL 15+ databases grant the database owner access to create objects in `public`. For a separate pipeline role, either grant it `USAGE` and `CREATE` on `public` in the pipeline database, or pre-create a schema owned by that role and set `spec.database.externalDB.schema` to its name.
+
+Kubernetes accepts a change from `spec.database.externalDB.engine: mysql` to `postgresql`. Even if the prerequisite checks pass, this version of the operator reports `APIServerReady=False` and skips deploying workloads that use PostgreSQL. Healthy pods in the existing API server Deployment can continue serving requests using MySQL. Changing the setting does not migrate data.
+
+After upgrading the operator, if your existing MySQL API server uses a mounted CA bundle, wait for `status.apiServerCABundleSource` to appear on the DSPA before switching to PostgreSQL. The operator needs that record to refresh the CA bundle for the existing MySQL API server while PostgreSQL workloads are disabled.
+
 ### MariaDB
 
 To deploy a standalone MariaDB metadata database (rather than providing your own database connection details), simply add a `mariaDB` item under the `spec.database` in your DSPA definition with an `deploy` key set to `true`.  All other fields are defaultable/optional, see [All Fields DSPA Example](config/samples/v2/dspa-all-fields/dspa_all_fields.yaml) for full details.  Note that this component is mutually exclusive with externally-provided databases (defined by `spec.database.externalDB`).

@@ -218,6 +218,10 @@ func (r *DSPAReconciler) isDatabaseAccessible(dsp *dspav1.DataSciencePipelinesAp
 
 	decodePass, _ := b64.StdEncoding.DecodeString(params.DBConnection.Password)
 	dbConnectionTimeout := config.GetDurationConfigWithDefault(config.DBConnectionTimeoutConfigName, config.DefaultDBConnectionTimeout)
+	if params.DBConnection.Engine == dspav1.DatabaseEnginePostgreSQL {
+		err := checkPostgreSQL(params.DBConnection, string(decodePass), params.DBConnection.PostgreSQLOptions, params.APICustomPemCerts, dbConnectionTimeout)
+		return err == nil, err
+	}
 
 	var extraParamsJson map[string]string
 	err := json.Unmarshal([]byte(params.DBConnection.ExtraParams), &extraParamsJson)
