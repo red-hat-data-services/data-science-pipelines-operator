@@ -22,7 +22,10 @@ import (
 
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestDeployCommonPolicies(t *testing.T) {
@@ -84,4 +87,30 @@ func TestDeployCommonPolicies(t *testing.T) {
 	created, err = reconciler.IsResourceCreated(ctx, np, expectedEnvoyNetworkPolicyName, testNamespace)
 	assert.True(t, created)
 	assert.Nil(t, err)
+}
+
+func TestScopedDSPAReconcileLeavesAuthDelegationToPlatform(t *testing.T) {
+	ctx, params, reconciler := CreateNewTestObjects()
+	reconciler.PlatformManagedRBAC = true
+	params.Name, params.Namespace = "sample", "project"
+	dspa := &dspav1.DataSciencePipelinesApplication{}
+	dspa.Name, dspa.Namespace = params.Name, params.Namespace
+
+	require.NoError(t, reconciler.ReconcileCommon(dspa, params))
+
+	var bindings rbacv1.ClusterRoleBindingList
+	require.NoError(t, reconciler.List(ctx, &bindings))
+	require.Empty(t, bindings.Items)
+}
+
+func TestScopedDSPACleanupLeavesAuthDelegationToPlatform(t *testing.T) {
+	ctx, params, reconciler := CreateNewTestObjects()
+	reconciler.PlatformManagedRBAC = true
+	params.Name, params.Namespace = "sample", "project"
+	binding := &rbacv1.ClusterRoleBinding{}
+	binding.Name = "ds-pipeline-ui-auth-delegator-project-sample"
+	require.NoError(t, reconciler.Create(ctx, binding))
+
+	require.NoError(t, reconciler.CleanUpCommon(params))
+	require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(binding), &rbacv1.ClusterRoleBinding{}))
 }

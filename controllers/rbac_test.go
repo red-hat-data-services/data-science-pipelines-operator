@@ -293,3 +293,39 @@ func TestOperatorRolesAreSupersetOfRoleTemplates(t *testing.T) {
 		})
 	}
 }
+
+func TestOperandRolesOmitClusterScopedPermissions(t *testing.T) {
+	// The operand Roles are namespaced; rules for cluster-scoped resources are
+	// ineffective there and must not be granted at all.
+	clusterScoped := []string{
+		"persistentvolumes",
+		"subjectaccessreviews",
+		"tokenreviews",
+		"selfsubjectaccessreviews",
+		"selfsubjectrulesreviews",
+		"nodes",
+		"namespaces",
+		"clusterroles",
+		"clusterrolebindings",
+		"storageclasses",
+		"customresourcedefinitions",
+		"apiservices",
+		"ingressclasses",
+	}
+	for _, path := range []string{
+		"../config/internal/apiserver/default/role_pipeline-runner.yaml.tmpl",
+		"../config/internal/apiserver/default/role_ds-pipeline.yaml.tmpl",
+	} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			rules := parseRoleTemplate(t, path)
+			if !assert.NotEmpty(t, rules) {
+				return
+			}
+			for _, rule := range rules {
+				for _, resource := range clusterScoped {
+					assert.NotContains(t, rule.Resources, resource)
+				}
+			}
+		})
+	}
+}

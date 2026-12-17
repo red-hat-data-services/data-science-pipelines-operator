@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -56,6 +57,13 @@ var (
 	scheme   = runtime.NewScheme()
 	setupLog = ctrl.Log.WithName("setup")
 )
+
+// leaderElectionRunnable adapts a function to a manager.LeaderElectionRunnable
+// so only the elected leader runs it when leader election is enabled.
+type leaderElectionRunnable func(ctx context.Context) error
+
+func (fn leaderElectionRunnable) Start(ctx context.Context) error { return fn(ctx) }
+func (fn leaderElectionRunnable) NeedLeaderElection() bool        { return true }
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
@@ -174,14 +182,58 @@ func main() {
 		}
 	}
 
-	if err = (&controllers.DSPAReconciler{
-		Client:                  mgr.GetClient(),
+	reconcileClient := mgr.GetClient()
+	platformManagedRBAC := os.Getenv("DSPO_PLATFORM_MANAGED_RBAC") == "true"
+	if platformManagedRBAC {
+		reconcileClient, err = client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
+		if err != nil {
+			setupLog.Error(err, "unable to create uncached client for project-scoped operands")
+			os.Exit(1)
+		}
+	}
+
+	reconciler := &controllers.DSPAReconciler{
+		Client:                  reconcileClient,
 		Scheme:                  mgr.GetScheme(),
 		Log:                     ctrl.Log,
 		TemplatesPath:           "config/internal/",
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 		WebhookAnnotations:      webhookAnnotations,
-	}).SetupWithManager(mgr); err != nil {
+		PlatformManagedRBAC:     platformManagedRBAC,
+	}
+
+	if platformManagedRBAC {
+		podName, podUID := os.Getenv("DSPO_POD_NAME"), os.Getenv("DSPO_POD_UID")
+		if podName == "" || podUID == "" {
+			setupLog.Error(fmt.Errorf("missing environment variable"),
+				"DSPO_POD_NAME and DSPO_POD_UID must be set in platform-managed RBAC mode")
+			os.Exit(1)
+		}
+		// The maintenance loop reports the scoped RBAC lease identity and
+		// applies the shared webhook workload; only the elected leader runs it.
+		err = mgr.Add(leaderElectionRunnable(func(ctx context.Context) error {
+			ticker := time.NewTicker(20 * time.Second)
+			defer ticker.Stop()
+
+			for {
+				if err := controllers.ScopedMaintenanceTick(ctx, reconcileClient, reconciler, dspoNamespace, podName, podUID); err != nil && ctx.Err() == nil {
+					setupLog.Error(err, "scoped DSPO maintenance failed")
+				}
+
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-ticker.C:
+				}
+			}
+		}))
+		if err != nil {
+			setupLog.Error(err, "unable to register scoped DSPO maintenance")
+			os.Exit(1)
+		}
+	}
+
+	if err = reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DSPAParams")
 		os.Exit(1)
 	}

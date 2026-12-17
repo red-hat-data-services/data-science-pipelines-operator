@@ -28,6 +28,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type Client struct {
@@ -39,6 +40,29 @@ func TestExtractParams_WithEmptyDSPA(t *testing.T) {
 	ctx, params, reconciler := CreateNewTestObjects()
 	err := params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log)
 	assert.Nil(t, err)
+}
+
+func TestExtractParams_TrustedCAOwnerWithoutTypeMeta(t *testing.T) {
+	t.Setenv("SSL_CERT_FILE", "testdata/tls/empty-ca-bundle.crt")
+	ctx, params, reconciler := CreateNewTestObjects()
+	dspa := testutil.CreateDSPAWithAPIServerCABundle("ca.crt", "custom-ca")
+	dspa.TypeMeta = metav1.TypeMeta{}
+	dspa.UID = "dspa-uid"
+	require.NoError(t, reconciler.Create(ctx, &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: dspa.Namespace, Name: "custom-ca"},
+		Data:       map[string]string{"ca.crt": "bundle-contents"},
+	}))
+
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	var bundle v1.ConfigMap
+	require.NoError(t, reconciler.Get(ctx, client.ObjectKey{
+		Namespace: dspa.Namespace, Name: params.CustomCABundle.ConfigMapName,
+	}, &bundle))
+	gvk := dspav1.GroupVersion.WithKind("DataSciencePipelinesApplication")
+	require.Equal(t, []metav1.OwnerReference{*metav1.NewControllerRef(dspa, gvk)}, bundle.OwnerReferences)
+	require.Equal(t, gvk.GroupVersion().String(), params.APIVersion)
+	require.Equal(t, gvk.Kind, params.Kind)
 }
 
 func TestExtractParams_CABundle(t *testing.T) {
