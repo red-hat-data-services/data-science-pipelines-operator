@@ -178,8 +178,9 @@ func (r *DSPAReconciler) ReconcileAPIServer(ctx context.Context, dsp *dspav1.Dat
 		}
 		combinedConfigHashInput = combinedConfigHashInput + string(imgEnv)
 	}
+	combinedConfigHashInput += params.apiServerPostgreSQLCAHashInput
 
-	// Config hash for pod rollout when sample config, workspace, plugins, managed pipelines, or platform version change.
+	// Roll out the API server when its mounted configuration or trust changes.
 	params.APIServerConfigHash = fmt.Sprintf("%x", sha256.Sum256([]byte(combinedConfigHashInput)))
 
 	log.Info("Applying APIServer Resources")
