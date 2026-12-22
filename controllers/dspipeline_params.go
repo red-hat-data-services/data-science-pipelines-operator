@@ -49,6 +49,105 @@ import (
 
 const MlmdIsRequired = "MLMD explicitly disabled in DSPA, but is a required component for DSP"
 
+// Refresh the mounted bundle from the sources recorded for the retained MySQL pods.
+func refreshGatedCABundle(ctx context.Context, kubeClient client.Client, dsp *dspa.DataSciencePipelinesApplication) error {
+	name := config.CustomDSPTrustedCAConfigMapNamePrefix + "-" + dsp.Name
+	current, err := util.GetConfigMap(ctx, name, dsp.Namespace, kubeClient)
+	if apierrs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(current, dsp) || len(current.Data) != 1 {
+		return nil
+	}
+	if dsp.Status.APIServerCABundleSource == "" {
+		return errors.New("no CA source was recorded for the existing API server bundle before the switch to PostgreSQL")
+	}
+	podTLS, source, recorded := strings.Cut(dsp.Status.APIServerCABundleSource, ":")
+	if !recorded || (podTLS != "true" && podTLS != "false") {
+		return nil
+	}
+
+	var customCA *dspa.CABundle
+	if source != "" {
+		name, key, valid := strings.Cut(source, "/")
+		if !valid {
+			return nil
+		}
+		customCA = &dspa.CABundle{ConfigMapName: name, ConfigMapKey: key}
+	}
+	certs, err := collectAPICABundle(ctx, kubeClient, dsp.Namespace, customCA, podTLS == "true", false)
+	if err != nil || len(certs) == 0 {
+		return err
+	}
+
+	// Keep the filename already mounted by the running deployment.
+	bundle := string(bytes.Join(certs, []byte("\n")))
+	for key, data := range current.Data {
+		if data == bundle {
+			return nil
+		}
+		current.Data[key] = bundle
+	}
+	return kubeClient.Update(ctx, current)
+}
+
+func collectAPICABundle(ctx context.Context, kubeClient client.Client, namespace string, customCA *dspa.CABundle, podTLS, postgreSQL bool) ([][]byte, error) {
+	var certs [][]byte
+	appendCert := func(cert string) {
+		if strings.TrimSpace(cert) != "" {
+			certs = append(certs, []byte(cert))
+		}
+	}
+
+	// The platform ConfigMap may contain both system and custom CA bundles.
+	platformCA, err := util.GetConfigMap(ctx, config.GlobalODHCaBundleConfigMapName, namespace, kubeClient)
+	if err != nil && !apierrs.IsNotFound(err) {
+		return nil, err
+	}
+	for _, cert := range util.GetConfigMapValues(platformCA) {
+		appendCert(cert)
+	}
+	systemBundle, hasSystemBundle := platformCA.Data[config.GlobalODHCaBundleConfigMapSystemBundleKey]
+	if postgreSQL {
+		hasSystemBundle = strings.TrimSpace(systemBundle) != ""
+	}
+
+	if customCA != nil {
+		custom, err := util.GetConfigMap(ctx, customCA.ConfigMapName, namespace, kubeClient)
+		if err != nil {
+			return nil, err
+		}
+		appendCert(custom.Data[customCA.ConfigMapKey])
+	}
+
+	if podTLS {
+		serviceCA, err := util.GetConfigMap(ctx, config.OpenshiftServiceCAConfigMapName, namespace, kubeClient)
+		if err != nil {
+			return nil, err
+		}
+		serviceBundle := serviceCA.Data[config.OpenshiftServiceCAConfigMapKey]
+		if strings.TrimSpace(serviceBundle) == "" {
+			return nil, fmt.Errorf("expected key %s from configmap %s not found", config.OpenshiftServiceCAConfigMapKey, config.OpenshiftServiceCAConfigMapName)
+		}
+		appendCert(serviceBundle)
+	}
+
+	if len(certs) > 0 && !hasSystemBundle {
+		systemCerts, err := util.GetSystemCerts()
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(systemCerts)) != 0 {
+			certs = append(certs, systemCerts)
+		}
+	}
+	slices.SortFunc(certs, bytes.Compare)
+	return certs, nil
+}
+
 // ErrManagedPipelinesImageUnset is returned by ExtractParams when managed pipelines is enabled
 // but neither spec.apiServer.managedPipelines.image nor operator Images.PipelinesComponents resolves to a real image.
 var ErrManagedPipelinesImageUnset = errors.New("managedPipelines init image not configured")
@@ -66,6 +165,10 @@ type DSPAParams struct {
 	APIServerDefaultResourceName          string
 	APIServerServiceName                  string
 	APIServerConfigHash                   string
+	APIServerPostgreSQLConfigJSON         string
+	APIServerPostgreSQLEnv                map[string]string
+	apiServerPostgreSQLCAHashInput        string
+	postgreSQLWorkloadsGated              bool
 	KubeRBACProxy                         string
 	SampleConfigJSON                      string
 	ScheduledWorkflow                     *dspa.ScheduledWorkflow
@@ -113,8 +216,9 @@ type DSPAParams struct {
 	// If this is defined, then we assume we have additional certs
 	// we need to leverage for tls connections within dsp apiserver
 	// pipeline pods
-	CustomCABundle *dspa.CABundle
-	DSPONamespace  string
+	CustomCABundle        *dspa.CABundle
+	appliedCABundleSource string
+	DSPONamespace         string
 	// ApplicationsNamespace is the platform namespace where MLflow and other platform apps are deployed.
 	// Set from APPLICATIONS_NAMESPACE, falling back to DSPO_NAMESPACE for standalone deployments that
 	// do not inject it. Used to look up the MLflow CR and to scope MLflow NetworkPolicy peers.
@@ -193,6 +297,8 @@ type DSPAParams struct {
 }
 
 type DBConnection struct {
+	Engine            dspa.DatabaseEngine
+	Schema            string
 	Host              string
 	Port              string
 	Username          string
@@ -200,7 +306,8 @@ type DBConnection struct {
 	CredentialsSecret *dspa.SecretKeyValue
 	Password          string
 	DecodedPassword   string
-	ExtraParams       string
+	ExtraParams       string // MySQL connection options as JSON.
+	PostgreSQLOptions map[string]string
 }
 type ObjectStorageConnection struct {
 	Bucket            string
@@ -247,6 +354,10 @@ func (p *DSPAParams) UsingExternalDB(dsp *dspa.DataSciencePipelinesApplication) 
 		return true
 	}
 	return false
+}
+
+func (p *DSPAParams) usingPostgreSQL(dsp *dspa.DataSciencePipelinesApplication) bool {
+	return p.UsingExternalDB(dsp) && dsp.Spec.Database.ExternalDB.Engine == dspa.DatabaseEnginePostgreSQL
 }
 
 // DatabaseHealthCheckDisabled will return the value if the Database has disableHealthCheck specified in the CR, otherwise false.
@@ -382,25 +493,37 @@ func (p *DSPAParams) RetrieveOrCreateObjectStoreSecret(ctx context.Context, clie
 func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePipelinesApplication, client client.Client, log logr.Logger) error {
 
 	usingExternalDB := p.UsingExternalDB(dsp)
+	p.DBConnection.Engine = dspa.DatabaseEngineMySQL
 	if usingExternalDB {
-		// Assume validation for CR ensures these values exist
-		p.DBConnection.Host = dsp.Spec.Database.ExternalDB.Host
-		p.DBConnection.Port = dsp.Spec.Database.ExternalDB.Port
-		p.DBConnection.Username = dsp.Spec.Database.ExternalDB.Username
-		p.DBConnection.DBName = dsp.Spec.Database.ExternalDB.DBName
-		p.DBConnection.CredentialsSecret = dsp.Spec.Database.ExternalDB.PasswordSecret
+		database := dsp.Spec.Database
+		external := database.ExternalDB
+		p.DBConnection.Host = external.Host
+		p.DBConnection.Port = external.Port
+		p.DBConnection.Username = external.Username
+		p.DBConnection.DBName = external.DBName
+		p.DBConnection.CredentialsSecret = external.PasswordSecret
+		if external.PasswordSecret == nil || external.PasswordSecret.Name == "" || external.PasswordSecret.Key == "" {
+			return errors.New("spec.database.externalDB.passwordSecret requires a name and key")
+		}
 
-		// Assume default external connection is tls enabled
-		// user can override this via CustomExtraParams field
-		tlsParams := config.DBExtraParams{
-			"tls": "true",
+		switch external.Engine {
+		case "", dspa.DatabaseEngineMySQL:
+			setStringDefault(config.MariaDBHostPort, &p.DBConnection.Port)
+			if external.Schema != "" {
+				return errors.New("spec.database.externalDB.schema requires the postgresql engine")
+			}
+			dbExtraParams, err := config.GetDefaultDBExtraParams(config.DBExtraParams{"tls": "true"}, log)
+			if err != nil {
+				return err
+			}
+			p.DBConnection.ExtraParams = dbExtraParams
+		case dspa.DatabaseEnginePostgreSQL:
+			if err := p.DBConnection.setupPostgreSQL(database); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported spec.database.externalDB.engine %q", external.Engine)
 		}
-		dbExtraParams, err := config.GetDefaultDBExtraParams(tlsParams, log)
-		if err != nil {
-			log.Error(err, "Unexpected error encountered while retrieving DBExtraparams")
-			return err
-		}
-		p.DBConnection.ExtraParams = dbExtraParams
 
 		// Retreive DB Password from specified secret.  Ignore error if the secret simply doesn't exist (will be created later)
 		password, err := p.RetrieveSecret(ctx, client, p.DBConnection.CredentialsSecret.Name, p.DBConnection.CredentialsSecret.Key, log)
@@ -477,7 +600,7 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 	// User specified custom Extra parameters will always take precedence.
 	// Parameters are validated against an allow-list to prevent injection
 	// of dangerous driver-level flags (e.g. allowAllFiles).
-	if dsp.Spec.Database.CustomExtraParams != nil {
+	if dsp.Spec.Database != nil && dsp.Spec.Database.CustomExtraParams != nil && p.DBConnection.Engine == dspa.DatabaseEngineMySQL {
 		_, err := config.ValidateDBExtraParams(*dsp.Spec.Database.CustomExtraParams)
 		if err != nil {
 			log.Info(fmt.Sprintf("Rejected CustomExtraParams in DSPA: %v", err))
@@ -805,6 +928,11 @@ func (p *DSPAParams) LoadMlmdCertificates(ctx context.Context, client client.Cli
 func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePipelinesApplication, client client.Client, loggr logr.Logger) error {
 	p.Name = dsp.Name
 	p.Namespace = dsp.Namespace
+	if p.postgreSQLWorkloadsGated {
+		if err := refreshGatedCABundle(ctx, client, dsp); err != nil {
+			loggr.Error(err, "Failed to refresh the CA bundle for retained MySQL workloads", "dspa", dsp.Name, "namespace", dsp.Namespace)
+		}
+	}
 	p.DSPONamespace = os.Getenv("DSPO_NAMESPACE")
 	p.ApplicationsNamespace = strings.TrimSpace(os.Getenv("APPLICATIONS_NAMESPACE"))
 	if p.ApplicationsNamespace == "" {
@@ -1058,74 +1186,11 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 			}
 		}
 
-		// Track whether the "ca-bundle.crt" configmap key from odh-trusted-ca bundle
-		// was found, this will be used to decide whether we need to account for this
-		// ourselves later or not.
-		wellKnownCABundleAdded := false
-
-		// Check for cert bundle provided by the platform instead of by the DSPA user
-		// If it exists, include this cert for tls verifications
-		globalCABundleCFGMapName := config.GlobalODHCaBundleConfigMapName
-
-		odhTrustedCABundleConfigMap, err := util.GetConfigMap(ctx, globalCABundleCFGMapName, p.Namespace, client)
+		certs, err := collectAPICABundle(ctx, client, p.Namespace, p.APIServer.CABundle, p.PodToPodTLS, p.usingPostgreSQL(dsp))
 		if err != nil {
-			// If the global cert configmap is not available, that is OK
-			if !apierrs.IsNotFound(err) {
-				log.Info(fmt.Sprintf("Encountered error when attempting to fetch ConfigMap: [%s], Error: %v", globalCABundleCFGMapName, err))
-				return err
-			}
-		} else {
-			// Found a cert provided by odh-operator. Consume it.
-			globalCerts := util.GetConfigMapValues(odhTrustedCABundleConfigMap)
-			log.Info(fmt.Sprintf("Found global CA Bundle %s present in this namespace %s, this bundle will be included in external tls connections.", config.GlobalODHCaBundleConfigMapName, p.Namespace))
-			// "odh-trusted-ca-bundle" can have fields: "odh-ca-bundle.crt" and "ca-bundle.crt", we need to utilize both
-			for _, val := range globalCerts {
-				// If the ca-bundle field is empty, ignore it
-				if strings.TrimSpace(val) != "" {
-					p.APICustomPemCerts = append(p.APICustomPemCerts, []byte(val))
-				}
-			}
-			// If odh-trusted-ca-bundle is created via network operator then this is always going to be present
-			// however if a user creates this, they may accidentally leave this out, so we need to account for this
-			_, ok := odhTrustedCABundleConfigMap.Data[config.GlobalODHCaBundleConfigMapSystemBundleKey]
-			if ok {
-				wellKnownCABundleAdded = true
-			}
+			return err
 		}
-
-		// If user provided a CA bundle, include this in tls verification
-		if p.APIServer.CABundle != nil {
-			dspaCaBundleCfgKey, dspaCaBundleCfgName := p.APIServer.CABundle.ConfigMapKey, p.APIServer.CABundle.ConfigMapName
-			dspaCAConfigMap, dspaCACfgErr := util.GetConfigMap(ctx, dspaCaBundleCfgName, p.Namespace, client)
-			if dspaCACfgErr != nil && apierrs.IsNotFound(dspaCACfgErr) {
-				log.Info(fmt.Sprintf("ConfigMap [%s] was not found in namespace [%s]", dspaCAConfigMap.Name, p.Namespace))
-				return dspaCACfgErr
-			} else if dspaCACfgErr != nil {
-				log.Info(fmt.Sprintf("Encountered error when attempting to fetch ConfigMap: [%s], Error: %v", dspaCaBundleCfgName, dspaCACfgErr))
-				return dspaCACfgErr
-			}
-			dspaProvidedCABundle := util.GetConfigMapValue(dspaCaBundleCfgKey, dspaCAConfigMap)
-			// If the ca-bundle field is empty, ignore it
-			if strings.TrimSpace(dspaProvidedCABundle) != "" {
-				p.APICustomPemCerts = append(p.APICustomPemCerts, []byte(dspaProvidedCABundle))
-			}
-		}
-
-		// If PodToPodTLS is enabled, we need to include service-ca ca-bundles to recognize the certs
-		// that are signed by service-ca. These can be accessed via "openshift-service-ca.crt"
-		// configmap.
-		if p.PodToPodTLS {
-			serviceCA, serviceCACfgErr := util.GetConfigMap(ctx, config.OpenshiftServiceCAConfigMapName, p.Namespace, client)
-			if serviceCACfgErr != nil {
-				log.Info(fmt.Sprintf("Encountered error when attempting to fetch ConfigMap: [%s]. Error: %v", config.OpenshiftServiceCAConfigMapName, serviceCA))
-				return serviceCACfgErr
-			}
-			serviceCABundle := util.GetConfigMapValue(config.OpenshiftServiceCAConfigMapKey, serviceCA)
-			if strings.TrimSpace(serviceCABundle) == "" {
-				return fmt.Errorf("expected key %s from configmap %s not found", config.OpenshiftServiceCAConfigMapKey, config.OpenshiftServiceCAConfigMapName)
-			}
-			p.APICustomPemCerts = append(p.APICustomPemCerts, []byte(serviceCABundle))
-		}
+		p.APICustomPemCerts = certs
 
 		if p.APIServer.CABundleFileMountPath != "" {
 			p.CustomCABundleRootMountPath = p.APIServer.CABundleFileMountPath
@@ -1146,56 +1211,44 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 		// 2) populate CustomCABundle SOT var for pipeline pods and artifact script to utilize during templating
 		// 3) set ssl_cert_dir for api server
 		if len(p.APICustomPemCerts) > 0 {
-
-			// We need to ensure system certs are always part of this new configmap
-			// We can either source this from odh-trusted-ca-bundle cfgmap if provided,
-			// or fetch one from "config-trusted-cabundle" configmap, which is always present in an ocp ns
-			if !wellKnownCABundleAdded {
-				certs, sysCertsErr := util.GetSystemCerts()
-				if sysCertsErr != nil {
-					return sysCertsErr
-				}
-
-				if len(bytes.TrimSpace(certs)) != 0 {
-					p.APICustomPemCerts = append(p.APICustomPemCerts, certs)
-				}
-			}
-
 			p.CustomCABundle = &dspa.CABundle{
 				ConfigMapKey:  dspTrustedCAConfigMapKey,
 				ConfigMapName: fmt.Sprintf("%s-%s", config.CustomDSPTrustedCAConfigMapNamePrefix, p.Name),
 			}
 
-			// Combine certs into a single configmap field
-			customCABundleCert := &v1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      p.CustomCABundle.ConfigMapName,
-					Namespace: p.Namespace,
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							APIVersion:         dsp.APIVersion,
-							Kind:               dsp.Kind,
-							Name:               dsp.Name,
-							UID:                dsp.UID,
-							Controller:         util.BoolPointer(true),
-							BlockOwnerDeletion: util.BoolPointer(true),
+			if !p.postgreSQLWorkloadsGated {
+				// Combine certs into a single configmap field
+				customCABundleCert := &v1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      p.CustomCABundle.ConfigMapName,
+						Namespace: p.Namespace,
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion:         dsp.APIVersion,
+								Kind:               dsp.Kind,
+								Name:               dsp.Name,
+								UID:                dsp.UID,
+								Controller:         util.BoolPointer(true),
+								BlockOwnerDeletion: util.BoolPointer(true),
+							},
 						},
 					},
-				},
 
-				Data: map[string]string{
-					p.CustomCABundle.ConfigMapKey: string(bytes.Join(p.APICustomPemCerts, []byte("\n"))),
-				},
-			}
-
-			err := client.Create(ctx, customCABundleCert)
-			if apierrs.IsAlreadyExists(err) {
-				err := client.Update(ctx, customCABundleCert)
-				if err != nil {
+					Data: map[string]string{
+						p.CustomCABundle.ConfigMapKey: string(bytes.Join(p.APICustomPemCerts, []byte("\n"))),
+					},
+				}
+				if err := client.Create(ctx, customCABundleCert); apierrs.IsAlreadyExists(err) {
+					if err := client.Update(ctx, customCABundleCert); err != nil {
+						return err
+					}
+				} else if err != nil {
 					return err
 				}
-			} else if err != nil {
-				return err
+				p.appliedCABundleSource = fmt.Sprintf("%t:", p.PodToPodTLS)
+				if ref := p.APIServer.CABundle; ref != nil {
+					p.appliedCABundleSource += ref.ConfigMapName + "/" + ref.ConfigMapKey
+				}
 			}
 
 			// We need to update the default SSL_CERT_DIR to include
@@ -1266,6 +1319,13 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 	err = p.SetupDBParams(ctx, dsp, client, log)
 	if err != nil {
 		return err
+	}
+	if p.DBConnection.Engine == dspa.DatabaseEnginePostgreSQL {
+		if err := p.setAPIServerPostgreSQLConfig(); err != nil {
+			return err
+		}
+		// PostgreSQL loads its root certificates at startup.
+		p.apiServerPostgreSQLCAHashInput = string(bytes.Join(p.APICustomPemCerts, []byte("\n")))
 	}
 
 	err = p.SetupObjectParams(ctx, dsp, client, log)
