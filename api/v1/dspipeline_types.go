@@ -274,6 +274,38 @@ type APIServer struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	PipelineTaskPVCDefaultStorageClass string `json:"pipelineTaskPVCDefaultStorageClass,omitempty"`
+
+	// DefaultPipelineRunnerServiceAccount is the ServiceAccount used by pipeline runs
+	// that do not specify one. The ServiceAccount is not created by DSPO: it must
+	// already exist in the namespace of this DSPA, with whatever RBAC the pipeline
+	// workloads require. Changing this field only affects new runs: the
+	// DSPO-managed "pipeline-runner-<dspa-name>" ServiceAccount, Role, and
+	// RoleBinding keep existing and stay allowed, so recurring runs created
+	// before the switch (which persist and resubmit their resolved
+	// ServiceAccount) keep working. Recurring runs created while a custom
+	// default was set persist and resubmit that account too: clearing or
+	// replacing the custom default makes those runs fail on subsequent
+	// triggers unless the previous account remains listed in
+	// allowedServiceAccounts. When unset, empty, or whitespace-only,
+	// defaults to "pipeline-runner-<dspa-name>", which DSPO creates and binds.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^$|^\s+$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	DefaultPipelineRunnerServiceAccount string `json:"defaultPipelineRunnerServiceAccount,omitempty"`
+
+	// AllowedServiceAccounts lists the ServiceAccounts, in addition to the
+	// configured default pipeline runner ServiceAccount, that pipeline runs may
+	// specify via serviceAccountName. The ServiceAccounts are not created by
+	// DSPO: they must already exist in the namespace of this DSPA, with
+	// whatever RBAC the pipeline workloads require. The DSPO-managed
+	// "pipeline-runner-<dspa-name>" ServiceAccount is always allowed, whether
+	// or not it is listed, alongside the configured default. When unset, only
+	// the configured default and the managed runner are allowed.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	AllowedServiceAccounts []string `json:"allowedServiceAccounts,omitempty"`
 }
 
 type APIServerWorkspace struct {
@@ -359,6 +391,7 @@ type Database struct {
 	// timeTruncate, connectionAttributes, sslmode, connect_timeout, application_name.
 	// Any other key (including driver-level flags such as allowAllFiles or
 	// allowCleartextPasswords) will be rejected.
+	// PostgreSQL accepts only sslmode, connect_timeout, and application_name.
 	//
 	// If updating post DSPA deployment, then a manual restart of the pipeline server pod will be required
 	// so the new configmap may be consumed.
@@ -402,10 +435,28 @@ type MariaDB struct {
 	ResourceClaims []PodResourceClaim `json:"resourceClaims,omitempty"`
 }
 
+type DatabaseEngine string
+
+const (
+	DatabaseEngineMySQL      DatabaseEngine = "mysql"
+	DatabaseEnginePostgreSQL DatabaseEngine = "postgresql"
+)
+
+// +kubebuilder:validation:XValidation:rule="!has(self.schema) || (has(self.engine) && self.engine == 'postgresql')",message="schema requires the postgresql engine"
 type ExternalDB struct {
+	// Database engine. Defaults to mysql when omitted.
+	// +kubebuilder:validation:Enum=mysql;postgresql
+	Engine DatabaseEngine `json:"engine,omitempty"`
+	// PostgreSQL schema. Defaults to public when omitted.
+	// If multiple DSPAs share a database, configure a distinct, pre-created
+	// schema for each DSPA and use a database role with access limited to that schema.
+	// +kubebuilder:validation:MaxLength=63
+	Schema string `json:"schema,omitempty"`
 	// +kubebuilder:validation:Required
-	Host           string          `json:"host"`
-	Port           string          `json:"port"`
+	Host string `json:"host"`
+	// Database port. When empty or omitted, defaults to 3306 for MySQL or 5432 for PostgreSQL.
+	// +kubebuilder:validation:Optional
+	Port           string          `json:"port,omitempty"`
 	Username       string          `json:"username"`
 	DBName         string          `json:"pipelineDBName"`
 	PasswordSecret *SecretKeyValue `json:"passwordSecret"`
@@ -636,6 +687,8 @@ func (c *CredentialsMode) IsFromEnv() bool {
 }
 
 type DSPAStatus struct {
+	// APIServerCABundleSource records the CA source settings last applied to the API server.
+	APIServerCABundleSource string `json:"apiServerCABundleSource,omitempty"`
 	// +kubebuilder:validation:Optional
 	Components ComponentStatus    `json:"components,omitempty"`
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
