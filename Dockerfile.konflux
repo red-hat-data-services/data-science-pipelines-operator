@@ -27,7 +27,7 @@ USER root
 # Build
 RUN GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} GOFIPS140=v1.0.0 go build -tags no_openssl -a -o manager .
 
-FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9@sha256:ef035740c07083958046691de352cf88de710866187d28116e9616afb55e8215 AS runtime
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d AS runtime
 
 ## Build args to be used at this step
 ARG USER=65532
