@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/dspastatus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,9 +41,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
@@ -60,6 +65,8 @@ type DSPAReconciler struct {
 	TemplatesPath           string
 	MaxConcurrentReconciles int
 	WebhookAnnotations      map[string]string
+	PlatformManagedRBAC     bool
+	webhookWorkloadMu       sync.Mutex
 }
 
 func (r *DSPAReconciler) ApplyDir(owner mf.Owner, params *DSPAParams, directory string, fns ...mf.Transformer) error {
@@ -72,7 +79,7 @@ func (r *DSPAReconciler) ApplyDir(owner mf.Owner, params *DSPAParams, directory 
 
 func (r *DSPAReconciler) ApplyAll(owner mf.Owner, params *DSPAParams, templates []string, fns ...mf.Transformer) error {
 	for _, template := range templates {
-		err := r.Apply(owner, params, template)
+		err := r.Apply(owner, params, template, fns...)
 		if err != nil {
 			return err
 		}
@@ -81,7 +88,11 @@ func (r *DSPAReconciler) ApplyAll(owner mf.Owner, params *DSPAParams, templates 
 }
 
 func (r *DSPAReconciler) Apply(owner mf.Owner, params *DSPAParams, template string, fns ...mf.Transformer) error {
-	tmplManifest, err := config.Manifest(r.Client, r.TemplatesPath+template, params)
+	return r.applyWithClient(r.Client, owner, params, template, fns...)
+}
+
+func (r *DSPAReconciler) applyWithClient(api client.Client, owner mf.Owner, params *DSPAParams, template string, fns ...mf.Transformer) error {
+	tmplManifest, err := config.Manifest(api, r.TemplatesPath+template, params)
 	if err != nil {
 		return fmt.Errorf("error loading template (%s) yaml: %w", template, err)
 	}
@@ -104,6 +115,30 @@ func (r *DSPAReconciler) Apply(owner mf.Owner, params *DSPAParams, template stri
 	}
 
 	// Apply the manifest
+	return tmplManifest.Apply()
+}
+
+// applySharedWebhook applies one shared-webhook template without the
+// per-DSPA dsp-version label transformers. The shared webhook is not a DSPA
+// operand; its desired state must be identical for every writer (DSPA
+// reconciles and the maintenance tick alike), or the writers alternate the
+// label value and roll the webhook pod on every pass.
+func (r *DSPAReconciler) applySharedWebhook(api client.Client, owner mf.Owner, params *DSPAParams, template string, fns ...mf.Transformer) error {
+	tmplManifest, err := config.Manifest(api, r.TemplatesPath+template, params)
+	if err != nil {
+		return fmt.Errorf("error loading template (%s) yaml: %w", template, err)
+	}
+
+	tmplManifest, err = tmplManifest.Transform(mf.InjectOwner(owner))
+	if err != nil {
+		return err
+	}
+
+	tmplManifest, err = tmplManifest.Transform(fns...)
+	if err != nil {
+		return err
+	}
+
 	return tmplManifest.Apply()
 }
 
@@ -156,16 +191,10 @@ func (r *DSPAReconciler) DeleteResourceAll(params *DSPAParams, templates []strin
 }
 
 func (r *DSPAReconciler) DeleteResourceIfItExists(ctx context.Context, obj client.Object, nn types.NamespacedName) error {
-	err := r.Get(ctx, nn, obj)
-	if err == nil {
-		err = r.Delete(ctx, obj)
-	} else if apierrs.IsNotFound(err) {
-		err = nil
+	if err := r.Get(ctx, nn, obj); err != nil {
+		return client.IgnoreNotFound(err)
 	}
-	if err != nil {
-		return err
-	}
-	return err
+	return client.IgnoreNotFound(r.Delete(ctx, obj))
 }
 
 //+kubebuilder:rbac:groups=datasciencepipelinesapplications.opendatahub.io,resources=datasciencepipelinesapplications,verbs=get;list;watch;create;update;patch;delete
@@ -219,9 +248,14 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, err
 	}
 
-	dspaStatus := dspastatus.NewDSPAStatus(dspa)
+	// Manifestival uses the owner's GVK when building operand owner references.
+	dspa.SetGroupVersionKind(dspaOwnerGVK)
 
-	defer r.updateStatus(ctx, dspa, dspaStatus, log, req)
+	if !dspa.DeletionTimestamp.IsZero() {
+		return r.reconcileDSPADeletion(ctx, dspa, params)
+	}
+
+	dspaStatus := dspastatus.NewDSPAStatus(dspa)
 
 	if !util.DSPAWithSupportedDSPVersion(dspa) {
 		err1 := fmt.Errorf("unsupported DSP version %s detected. Please manually remove "+
@@ -234,51 +268,26 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		r.setStatusAsUnsupported(config.MLMDProxyReady, err1, dspaStatus.SetMLMDProxyStatus)
 		dspaStatus.SetDSPANotReady(err1, config.UnsupportedVersion)
 		log.Info(err1.Error())
+		if r.PlatformManagedRBAC {
+			// The project grant can arrive after the DSPA event. Retry status
+			// updates without looking up operands that may never be created.
+			dspa.Status.Conditions = dspaStatus.GetConditions()
+			return ctrl.Result{}, client.IgnoreNotFound(r.Status().Update(ctx, dspa))
+		}
+		r.updateStatus(ctx, dspa, dspaStatus, log, req)
 		return ctrl.Result{}, nil
 	}
 
-	// FixMe: Hack for stubbing gvk during tests as these are not populated by test suite
-	// https://github.com/opendatahub-io/data-science-pipelines-operator/pull/7#discussion_r1102887037
-	// In production we expect these to be populated
-	if dspa.Kind == "" {
-		dspa = dspa.DeepCopy()
-		gvk := dspav1.GroupVersion.WithKind("DataSciencePipelinesApplication")
-		dspa.APIVersion, dspa.Kind = gvk.Version, gvk.Kind
+	defer r.updateStatus(ctx, dspa, dspaStatus, log, req)
+
+	if controllerutil.AddFinalizer(dspa, finalizerName) {
+		if err := r.Update(ctx, dspa); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
-	// Ensure that empty values do not overwrite desired state
-	if dspa.ObjectMeta.DeletionTimestamp.IsZero() {
-		if !controllerutil.ContainsFinalizer(dspa, finalizerName) {
-			controllerutil.AddFinalizer(dspa, finalizerName)
-			if err := r.Update(ctx, dspa); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	} else {
-		if controllerutil.ContainsFinalizer(dspa, finalizerName) {
-			params.Name = dspa.Name
-			params.Namespace = dspa.Namespace
-			params.DSPONamespace = os.Getenv("DSPO_NAMESPACE")
-			if err := r.cleanUpResources(params); err != nil {
-				return ctrl.Result{}, err
-			}
-
-			if err := r.CleanUpWebhookIfUnused(ctx, dspa, params); err != nil {
-				return ctrl.Result{}, err
-			}
-
-			controllerutil.RemoveFinalizer(dspa, finalizerName)
-			if err := r.Update(ctx, dspa); err != nil {
-				return ctrl.Result{}, err
-			}
-			log.Info("DSPA resources cleaned up.")
-		}
-
-		// Stop reconciliation as the item is being deleted
-		return ctrl.Result{}, nil
-	}
-
-	requeueTime := config.GetDurationConfigWithDefault(config.RequeueTimeConfigName, config.DefaultRequeueTime)
+	requeueTime := scopedRequeueTime(r.PlatformManagedRBAC,
+		config.GetDurationConfigWithDefault(config.RequeueTimeConfigName, config.DefaultRequeueTime))
 
 	err = params.ExtractParams(ctx, dspa, r.Client, r.Log)
 	if err != nil {
@@ -327,31 +336,14 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			return ctrl.Result{}, err
 		}
 
-		if dspa.Spec.APIServer.PipelineStore == "kubernetes" {
-			err = r.ReconcileWebhook(ctx, params)
-			if err != nil {
-				dspaStatus.SetWebhookNotReady(err, config.FailingToDeploy)
-				return ctrl.Result{}, err
-			}
-			ready, reason := r.checkWebhookStatus(ctx, params)
-			if ready {
-				dspaStatus.SetWebhookReady()
-			} else {
-				dspaStatus.SetWebhookNotReady(nil, reason)
-				return ctrl.Result{RequeueAfter: requeueTime}, nil
-			}
-		} else {
-			dspaStatus.SetWebhookNotApplicable()
-		}
-
-		err = r.ReconcileAPIServer(ctx, dspa, params)
+		ready, err := r.reconcileAPIWithWebhook(ctx, dspa, params, dspaStatus)
 		if err != nil {
-			r.setStatusAsNotReady(config.APIServerReady, err, dspaStatus.SetApiServerStatus)
 			return ctrl.Result{}, err
-		} else {
-			r.setStatus(ctx, params.APIServerDefaultResourceName, config.APIServerReady, dspa,
-				dspaStatus.SetApiServerStatus, log)
 		}
+		if !ready {
+			return ctrl.Result{RequeueAfter: requeueTime}, nil
+		}
+		r.setStatus(ctx, params.APIServerDefaultResourceName, config.APIServerReady, dspa, dspaStatus.SetApiServerStatus, log)
 
 		err = r.ReconcilePersistenceAgent(dspa, params)
 		if err != nil {
@@ -423,6 +415,11 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{Requeue: true, RequeueAfter: requeueTime}, nil
 	}
 
+	if r.PlatformManagedRBAC {
+		// Operand changes do not enqueue reconciles in scoped mode.
+		return ctrl.Result{RequeueAfter: requeueTime}, nil
+	}
+
 	return ctrl.Result{}, nil
 }
 
@@ -446,6 +443,57 @@ func (r *DSPAReconciler) setStatus(ctx context.Context, resourceName string, con
 	}
 }
 
+func (r *DSPAReconciler) reconcileAPIWithWebhook(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, params *DSPAParams, status dspastatus.DSPAStatus) (bool, error) {
+	var applyNativeDeployment func(string) (bool, error)
+	if dspa.Spec.APIServer.PipelineStore == "kubernetes" {
+		if r.PlatformManagedRBAC && dspa.Spec.APIServer.Deploy {
+			applyNativeDeployment = func(template string) (bool, error) {
+				// Serialize the shared-webhook reconcile and the native
+				// Deployment apply against the maintenance tick and concurrent
+				// DSPA reconciles in this process.
+				r.webhookWorkloadMu.Lock()
+				defer r.webhookWorkloadMu.Unlock()
+				if ready, err := r.reconcileAPIWebhook(ctx, params, status); !ready || err != nil {
+					return ready, err
+				}
+				return true, r.Apply(dspa, params, template)
+			}
+		} else {
+			ready, err := func() (bool, error) {
+				if r.PlatformManagedRBAC {
+					r.webhookWorkloadMu.Lock()
+					defer r.webhookWorkloadMu.Unlock()
+				}
+				return r.reconcileAPIWebhook(ctx, params, status)
+			}()
+			if !ready || err != nil {
+				return ready, err
+			}
+		}
+	} else {
+		status.SetWebhookNotApplicable()
+	}
+
+	ready, err := r.reconcileAPIServer(ctx, dspa, params, applyNativeDeployment)
+	if err != nil && ready {
+		r.setStatusAsNotReady(config.APIServerReady, err, status.SetApiServerStatus)
+	}
+	return ready && err == nil, err
+}
+
+func (r *DSPAReconciler) reconcileAPIWebhook(ctx context.Context, params *DSPAParams, status dspastatus.DSPAStatus) (bool, error) {
+	if err := r.ReconcileWebhook(ctx, params); err != nil {
+		status.SetWebhookNotReady(err, config.FailingToDeploy)
+		return false, err
+	}
+	if ready, reason := r.checkWebhookStatus(ctx, params); !ready {
+		status.SetWebhookNotReady(nil, reason)
+		return false, nil
+	}
+	status.SetWebhookReady()
+	return true, nil
+}
+
 func (r *DSPAReconciler) checkWebhookStatus(ctx context.Context, params *DSPAParams) (bool, string) {
 	deployment := &appsv1.Deployment{}
 	err := r.Get(ctx, types.NamespacedName{Name: params.WebhookName, Namespace: params.DSPONamespace}, deployment)
@@ -461,7 +509,63 @@ func (r *DSPAReconciler) checkWebhookStatus(ctx context.Context, params *DSPAPar
 		return false, config.MinimumReplicasAvailable
 	}
 
+	if r.PlatformManagedRBAC {
+		manager, err := r.getWebhookManager(ctx, params.DSPONamespace)
+		if err != nil {
+			r.Log.Error(err, "Encountered error when looking up the DSPO manager Deployment for the shared webhook",
+				"namespace", params.DSPONamespace)
+			return false, config.FailingToDeploy
+		}
+		if !isScopedWebhookOwnedBy(deployment, manager) {
+			return false, config.FailingToDeploy
+		}
+		if !deployment.DeletionTimestamp.IsZero() || !r.platformWebhookAdmissionReady(ctx) {
+			return false, config.Deploying
+		}
+	}
+
 	return true, ""
+}
+
+func (r *DSPAReconciler) reconcileDSPADeletion(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, params *DSPAParams) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(dspa, finalizerName) {
+		return ctrl.Result{}, nil
+	}
+
+	if r.PlatformManagedRBAC {
+		server, err := r.deployedNativeAPIServer(ctx, dspa)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if server != nil {
+			// Keep the DSPA visible to the platform until the native API and its pods are gone.
+			if server.DeletionTimestamp.IsZero() {
+				err := r.Delete(ctx, server, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &server.UID})
+				if err := client.IgnoreNotFound(err); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: config.DefaultRequeueTime}, nil
+		}
+	}
+
+	params.Name = dspa.Name
+	params.Namespace = dspa.Namespace
+	params.DSPONamespace = os.Getenv("DSPO_NAMESPACE")
+	if err := r.cleanUpResources(params); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !r.PlatformManagedRBAC {
+		if err := r.CleanUpWebhookIfUnused(ctx, dspa, params); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	controllerutil.RemoveFinalizer(dspa, finalizerName)
+	if err := r.Update(ctx, dspa); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.Log.Info("DSPA resources cleaned up.", "namespace", dspa.Namespace, "dspa_name", dspa.Name)
+	return ctrl.Result{}, nil
 }
 
 func (r *DSPAReconciler) checkAvailableKubernetesDSPAs(ctx context.Context, excludeName, excludeNamespace string) (bool, error) {
@@ -567,6 +671,7 @@ func (r *DSPAReconciler) evaluateCondition(ctx context.Context, dspa *dspav1.Dat
 	// message
 	podList := &corev1.PodList{}
 	opts := []client.ListOption{
+		client.InNamespace(deployment.Namespace),
 		client.MatchingLabels(deployment.Spec.Selector.MatchLabels),
 	}
 	err = r.Client.List(ctx, podList, opts...)
@@ -688,9 +793,44 @@ func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSci
 	return status
 }
 
+// scopedRequeueTime keeps scoped-mode convergence alive: scoped watches drop
+// all Owns() sources, so a non-positive configured requeue would strand every
+// DSPA in Deploying.
+func scopedRequeueTime(platformManaged bool, configured time.Duration) time.Duration {
+	if platformManaged && configured <= 0 {
+		return config.DefaultRequeueTime
+	}
+	return configured
+}
+
+// dspaDeletionStarted reports update events where deletion just began.
+func dspaDeletionStarted(e event.UpdateEvent) bool {
+	return e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()
+}
+
+// scopedDSPAWatchPredicates filters DSPA events in platform-managed RBAC mode:
+// spec, label, and annotation changes plus the start of a deletion.
+func scopedDSPAWatchPredicates() predicate.Predicate {
+	return predicate.Or(
+		predicate.GenerationChangedPredicate{},
+		predicate.AnnotationChangedPredicate{},
+		predicate.LabelChangedPredicate{},
+		predicate.Funcs{UpdateFunc: dspaDeletionStarted},
+	)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles})
+
+	if r.PlatformManagedRBAC {
+		return controllerBuilder.
+			For(&dspav1.DataSciencePipelinesApplication{}, builder.WithPredicates(scopedDSPAWatchPredicates())).
+			Complete(r)
+	}
+
+	return controllerBuilder.
 		For(&dspav1.DataSciencePipelinesApplication{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Secret{}).
@@ -811,9 +951,6 @@ func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return []reconcile.Request{{NamespacedName: namespacedDspaName}}
 			}),
 		).
-		WithOptions(controller.Options{
-			MaxConcurrentReconciles: r.MaxConcurrentReconciles,
-		}).
 		Complete(r)
 }
 

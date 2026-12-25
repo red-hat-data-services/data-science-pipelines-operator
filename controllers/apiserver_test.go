@@ -24,8 +24,40 @@ import (
 
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestAPIServerReadinessChecksPodsInTheDSPAProject(t *testing.T) {
+	ctx, _, reconciler := CreateNewTestObjects()
+	dspa := &dspav1.DataSciencePipelinesApplication{ObjectMeta: metav1.ObjectMeta{Namespace: "project"}}
+	labels := map[string]string{"app": "ds-pipeline-sample"}
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: dspa.Namespace, Name: "ds-pipeline-sample"},
+		Spec:       appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+	}
+	require.NoError(t, reconciler.Create(ctx, deployment))
+	require.NoError(t, reconciler.Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "other-project", Name: "unrelated-failure", Labels: labels},
+		Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+	}))
+
+	condition, err := reconciler.evaluateCondition(ctx, dspa, deployment.Name, config.APIServerReady)
+	require.NoError(t, err)
+	require.Equal(t, config.Deploying, condition.Reason)
+
+	require.NoError(t, reconciler.Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: dspa.Namespace, Name: "project-failure", Labels: labels},
+		Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+	}))
+	condition, err = reconciler.evaluateCondition(ctx, dspa, deployment.Name, config.APIServerReady)
+	require.NoError(t, err)
+	require.Equal(t, config.FailingToDeploy, condition.Reason)
+	require.Contains(t, condition.Message, "project-failure")
+	require.NotContains(t, condition.Message, "unrelated-failure")
+}
 
 func TestDeployAPIServer(t *testing.T) {
 	testNamespace := "testnamespace"

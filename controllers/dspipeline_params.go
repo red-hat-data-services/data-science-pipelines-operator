@@ -529,14 +529,16 @@ func (p *DSPAParams) SetupMLMD(dsp *dspa.DataSciencePipelinesApplication, log lo
 	return nil
 }
 
+var dspaOwnerGVK = dspa.GroupVersion.WithKind("DataSciencePipelinesApplication")
+
 func (p *DSPAParams) SetupOwner(dsp *dspa.DataSciencePipelinesApplication) {
 	p.IncludeOwnerReference = config.GetBoolConfigWithDefault(config.ApiServerIncludeOwnerReferenceConfigName, config.DefaultApiServerIncludeOwnerReferenceConfigName)
 
 	if p.IncludeOwnerReference {
 		p.UID = dsp.UID
 		p.Name = dsp.Name
-		p.APIVersion = dsp.APIVersion
-		p.Kind = dsp.Kind
+		p.APIVersion = dspaOwnerGVK.GroupVersion().String()
+		p.Kind = dspaOwnerGVK.Kind
 	}
 }
 
@@ -763,18 +765,9 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 			// Combine certs into a single configmap field
 			customCABundleCert := &v1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      p.CustomCABundle.ConfigMapName,
-					Namespace: p.Namespace,
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							APIVersion:         dsp.APIVersion,
-							Kind:               dsp.Kind,
-							Name:               dsp.Name,
-							UID:                dsp.UID,
-							Controller:         util.BoolPointer(true),
-							BlockOwnerDeletion: util.BoolPointer(true),
-						},
-					},
+					Name:            p.CustomCABundle.ConfigMapName,
+					Namespace:       p.Namespace,
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dsp, dspaOwnerGVK)},
 				},
 
 				Data: map[string]string{

@@ -31,9 +31,11 @@ func (r *DSPAReconciler) ReconcileCommon(dsp *dspav1.DataSciencePipelinesApplica
 	if err != nil {
 		return err
 	}
-	err = r.ApplyWithoutOwner(params, commonCusterRolebindingTemplate)
-	if err != nil {
-		return err
+	if !r.PlatformManagedRBAC {
+		err = r.ApplyWithoutOwner(params, commonCusterRolebindingTemplate)
+		if err != nil {
+			return err
+		}
 	}
 
 	log.Info("Finished applying Common Resources")
@@ -41,9 +43,15 @@ func (r *DSPAReconciler) ReconcileCommon(dsp *dspav1.DataSciencePipelinesApplica
 }
 
 func (r *DSPAReconciler) CleanUpCommon(params *DSPAParams) error {
-	err := r.DeleteResource(params, commonCusterRolebindingTemplate)
-	if err != nil {
-		return err
+	if r.PlatformManagedRBAC {
+		// Cleanup of the legacy ds-pipeline-ui-auth-delegator ClusterRoleBindings
+		// is owned by the platform operator's
+		// removeOrphanedLegacyAuthBindings, which runs at scoped-rollout
+		// completion once the DSPA is gone and its consumers drained. Do not
+		// delete here: the platform must observe the binding to decide when the
+		// legacy cluster-wide RBAC can be retired.
+		return nil
 	}
-	return nil
+
+	return r.DeleteResource(params, commonCusterRolebindingTemplate)
 }

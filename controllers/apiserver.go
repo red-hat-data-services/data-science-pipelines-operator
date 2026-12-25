@@ -20,16 +20,22 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	dspa "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/config"
+	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/util"
 	v1 "github.com/openshift/api/route/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
 var apiServerTemplatesDir = "apiserver/default"
+
+// apiServerDeploymentTemplate is the template whose apply is gated on webhook
+// readiness in scoped mode; renaming it silently bypasses that gate.
+const apiServerDeploymentTemplate = "deployment.yaml.tmpl"
 
 const apiServerDefaultResourceNamePrefix = "ds-pipeline-"
 
@@ -121,17 +127,22 @@ func (r *DSPAReconciler) generateSampleConfigJSON(enableInstructLabPipeline, ena
 }
 
 func (r *DSPAReconciler) ReconcileAPIServer(ctx context.Context, dsp *dspav1.DataSciencePipelinesApplication, params *DSPAParams) error {
+	_, err := r.reconcileAPIServer(ctx, dsp, params, nil)
+	return err
+}
+
+func (r *DSPAReconciler) reconcileAPIServer(ctx context.Context, dsp *dspav1.DataSciencePipelinesApplication, params *DSPAParams, applyNativeDeployment func(string) (bool, error)) (webhookReady bool, err error) {
 	log := r.Log.WithValues("namespace", dsp.Namespace).WithValues("dspa_name", dsp.Name)
 
 	if !dsp.Spec.APIServer.Deploy {
 		r.Log.Info("Skipping Application of APIServer Resources")
-		return nil
+		return true, nil
 	}
 
 	log.Info("Generating Sample Config")
 	sampleConfigJSON, err := r.GetSampleConfig(dsp)
 	if err != nil {
-		return err
+		return true, err
 	}
 	params.SampleConfigJSON = sampleConfigJSON
 
@@ -139,32 +150,43 @@ func (r *DSPAReconciler) ReconcileAPIServer(ctx context.Context, dsp *dspav1.Dat
 	params.APIServerConfigHash = fmt.Sprintf("%x", sha256.Sum256([]byte(sampleConfigJSON)))
 
 	log.Info("Applying APIServer Resources")
-	err = r.ApplyDir(dsp, params, apiServerTemplatesDir)
+	templates, err := util.GetTemplatesInDir(r.TemplatesPath, apiServerTemplatesDir)
 	if err != nil {
-		return err
+		return true, err
+	}
+	for _, template := range templates {
+		if applyNativeDeployment != nil && filepath.Base(template) == apiServerDeploymentTemplate {
+			if ready, err := applyNativeDeployment(template); !ready || err != nil {
+				return ready, err
+			}
+			continue
+		}
+		if err := r.Apply(dsp, params, template); err != nil {
+			return true, err
+		}
 	}
 
 	if dsp.Spec.APIServer.EnableRoute {
 		err := r.Apply(dsp, params, serverRoute)
 		if err != nil {
-			return err
+			return true, err
 		}
 	} else {
 		route := &v1.Route{}
 		namespacedNamed := types.NamespacedName{Name: "ds-pipeline-" + dsp.Name, Namespace: dsp.Namespace}
 		err := r.DeleteResourceIfItExists(ctx, route, namespacedNamed)
 		if err != nil {
-			return err
+			return true, err
 		}
 	}
 
 	for _, template := range samplePipelineTemplates {
 		err := r.Apply(dsp, params, template)
 		if err != nil {
-			return err
+			return true, err
 		}
 	}
 
 	log.Info("Finished applying APIServer Resources")
-	return nil
+	return true, nil
 }
